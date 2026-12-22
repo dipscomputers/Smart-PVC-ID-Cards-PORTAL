@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { days, months, years } from '../utils/sampleData';
 import { Languages, Loader2, AlertCircle } from 'lucide-react';
 import { PhotographSection } from './PhotographSection';
+import { transliterateEnglishToMarathi } from '../utils/marathiTransliteration';
 
 interface PersonalInfoSectionProps {
   fullNameEn: string;
@@ -60,12 +61,19 @@ export const PersonalInfoSection: React.FC<PersonalInfoSectionProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: fullNameEn, type: 'person full name' }),
       });
-      const data = await res.json();
-      if (data.translated) {
-        onChange({ fullNameMr: data.translated });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = await res.json().catch(() => null);
+        if (data?.translated) {
+          onChange({ fullNameMr: data.translated });
+          return;
+        }
       }
+      const offline = transliterateEnglishToMarathi(fullNameEn);
+      if (offline) onChange({ fullNameMr: offline });
     } catch {
-      // Fallback
+      const offline = transliterateEnglishToMarathi(fullNameEn);
+      if (offline) onChange({ fullNameMr: offline });
     } finally {
       setIsTranslating(false);
     }

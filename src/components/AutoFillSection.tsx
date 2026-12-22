@@ -133,9 +133,11 @@ export const AutoFillSection: React.FC<AutoFillSectionProps> = ({ onAutoFill }) 
           }),
         });
 
-        const result = await response.json();
+        const contentType = response.headers.get('content-type') || '';
+        const isJson = contentType.includes('application/json');
+        const result = isJson ? await response.json().catch(() => null) : null;
 
-        if (result.success && result.data && Object.keys(result.data).length > 0) {
+        if (response.ok && result?.success && result.data && Object.keys(result.data).length > 0) {
           const normalized = normalizeExtracted(result.data);
 
           // Merge any fields that local extraction found if AI missed them
@@ -152,8 +154,8 @@ export const AutoFillSection: React.FC<AutoFillSectionProps> = ({ onAutoFill }) 
           onAutoFill(merged);
           setStatusMessage(`"${file.name}" मधून माहिती यशस्वीरीत्या फॉर्ममध्ये भरली गेली!`);
           setTimeout(() => setStatusMessage(null), 8000);
-        } else if (result.quotaExceeded) {
-          // Gracefully fallback to local extracted data
+        } else if (result?.quotaExceeded || !isJson || response.status === 404 || response.status === 405) {
+          // Gracefully fallback to local extracted data (Vercel/Netlify or quota limit)
           if (localData && Object.keys(localData).length > 0) {
             if (extractedPhoto) {
               localData.photoUrl = extractedPhoto;
@@ -166,7 +168,7 @@ export const AutoFillSection: React.FC<AutoFillSectionProps> = ({ onAutoFill }) 
             setTimeout(() => setStatusMessage(null), 8000);
           }
         } else {
-          throw new Error(result.error || 'Could not parse fields');
+          throw new Error(result?.error || 'Could not parse fields');
         }
       } catch (apiError: any) {
         console.warn('AI parsing issue, checking local extracted data:', apiError);

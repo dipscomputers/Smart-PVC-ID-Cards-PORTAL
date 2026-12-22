@@ -124,48 +124,92 @@ function cleanTableWrapping(text: string): string {
     .replace(/Agri\s*culture/gi, 'Agriculture');
 }
 
+function hasMeaningfulFarmerData(data?: Partial<FarmerFormData>): boolean {
+  if (!data) return false;
+  return Boolean(
+    data.farmerId ||
+    data.fullNameEn ||
+    data.fullNameMr ||
+    data.whatsappNumber ||
+    data.aadhaarNumber ||
+    (Array.isArray(data.lands) && data.lands.length > 0)
+  );
+}
+
 /**
- * Parses the official Maharashtra AgriStack "Farmer Registration Form" PDF
- * extracts farmer details, photo, and complete land records across all pages.
+ * Parses the official Maharashtra AgriStack "Farmer Registration Form" PDF.
+ * Runs PDF text extraction and photo extraction independently so slow photo
+ * HD processing never cancels or discards extracted form data (works on
+ * Vercel/Netlify static hosting as well as full-stack deployments).
  */
 export async function parseFarmerRegistrationPdf(file: File): Promise<ParsedFarmerRegistrationData> {
-  // 1. Try local browser extraction with 2.5s timeout
+  // Start photo extraction in parallel (never blocks/cancels text parsing)
+  const photoPromise = extractPhotoFromDocument(file).catch((err) => {
+    console.warn('Photo extract error:', err);
+    return null;
+  });
+
+  let bestResult: ParsedFarmerRegistrationData | null = null;
+
+  // 1. Primary: full local browser PDF.js text + table parser (no photo work inside)
   try {
-    const localTimeout = new Promise<never>((_, reject) => 
-      setTimeout(() => reject(new Error('Local parser timeout')), 2500)
+    const localTimeout = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Local parser timeout')), 12000)
     );
     const clientResult = await Promise.race([parsePdfLocally(file), localTimeout]);
-    if (clientResult.rawPdfText && clientResult.rawPdfText.trim().length > 30 && (clientResult.formData.farmerId || clientResult.formData.fullNameEn || clientResult.formData.whatsappNumber)) {
-      return clientResult;
+    if (hasMeaningfulFarmerData(clientResult.formData)) {
+      bestResult = clientResult;
+    } else if (clientResult.rawPdfText && clientResult.rawPdfText.trim().length > 0) {
+      bestResult = clientResult;
     }
   } catch (clientErr) {
-    console.warn('Client PDF parse fallback to server:', clientErr);
+    console.warn('Client PDF text parse error:', clientErr);
   }
 
-  // 2. Server-side robust fallback
-  try {
-    const serverResult = await parseFarmerPdfViaServer(file);
-    // Also attempt photo extraction locally if not present
-    if (!serverResult.extractedPhotoUrl) {
-      try {
-        serverResult.extractedPhotoUrl = await extractPhotoFromDocument(file);
-      } catch (err) {
-        console.warn('Photo extract error:', err);
+  // 2. If local text extraction didn't find key fields (e.g. scanned/image PDF), try server API
+  if (!bestResult || !hasMeaningfulFarmerData(bestResult.formData)) {
+    try {
+      const serverResult = await parseFarmerPdfViaServer(file);
+      if (hasMeaningfulFarmerData(serverResult.formData)) {
+        bestResult = serverResult;
       }
+    } catch (serverErr) {
+      console.warn('Server PDF parser unavailable:', serverErr);
     }
-    return serverResult;
-  } catch (serverErr) {
-    console.error('Server PDF parser error:', serverErr);
   }
 
-  // 3. Fallback to basic text parser
-  const basic = await parsePdfTextLocally(file);
-  const photo = await extractPhotoFromDocument(file).catch(() => null);
+  // 3. Last-resort lightweight regex parser in browser
+  if (!bestResult || !hasMeaningfulFarmerData(bestResult.formData)) {
+    const basic = await parsePdfTextLocally(file).catch(() => ({} as Partial<FarmerFormData>));
+    if (hasMeaningfulFarmerData(basic)) {
+      bestResult = {
+        formData: basic,
+        rawPdfText: bestResult?.rawPdfText || '',
+        totalPages: bestResult?.totalPages || 1,
+        extractedPhotoUrl: bestResult?.extractedPhotoUrl || null,
+        enrollmentNo: bestResult?.enrollmentNo || '',
+      };
+    }
+  }
+
+  const extractedPhotoUrl = (await photoPromise) || bestResult?.extractedPhotoUrl || null;
+
+  if (bestResult) {
+    return {
+      ...bestResult,
+      formData: {
+        ...bestResult.formData,
+        ...(extractedPhotoUrl ? { photoUrl: extractedPhotoUrl } : {}),
+      },
+      extractedPhotoUrl,
+    };
+  }
+
   return {
-    formData: basic,
+    formData: extractedPhotoUrl ? { photoUrl: extractedPhotoUrl } : {},
     rawPdfText: '',
     totalPages: 1,
-    extractedPhotoUrl: photo,
+    extractedPhotoUrl,
   };
 }
 
@@ -191,9 +235,10 @@ async function parseFarmerPdfViaServer(file: File): Promise<ParsedFarmerRegistra
       body: JSON.stringify({ base64Data, fileName: file.name }),
     });
 
-    if (resp.ok) {
-      const data = await resp.json();
-      if (data.success && data.formData && (data.formData.farmerId || data.formData.fullNameEn || data.formData.whatsappNumber)) {
+    const contentType = resp.headers.get('content-type') || '';
+    if (resp.ok && contentType.includes('application/json')) {
+      const data = await resp.json().catch(() => null);
+      if (data?.success && hasMeaningfulFarmerData(data.formData)) {
         return {
           formData: data.formData,
           rawPdfText: data.rawPdfText || '',
@@ -204,10 +249,10 @@ async function parseFarmerPdfViaServer(file: File): Promise<ParsedFarmerRegistra
       }
     }
   } catch (e) {
-    console.warn('/api/parse-farmer-pdf error, trying Gemini fallback:', e);
+    console.warn('/api/parse-farmer-pdf unavailable, trying Gemini fallback:', e);
   }
 
-  // 2. Try /api/parse-document with Gemini 2.5 Flash
+  // 2. Try /api/parse-document with Gemini
   try {
     const resp = await fetch('/api/parse-document', {
       method: 'POST',
@@ -218,48 +263,52 @@ async function parseFarmerPdfViaServer(file: File): Promise<ParsedFarmerRegistra
       }),
     });
 
-    if (resp.ok) {
-      const data = await resp.json();
-      if (data.success && data.data) {
+    const contentType = resp.headers.get('content-type') || '';
+    if (resp.ok && contentType.includes('application/json')) {
+      const data = await resp.json().catch(() => null);
+      if (data?.success && data.data) {
         const d = data.data;
-        return {
-          formData: {
-            fullNameEn: d.fullNameEn,
-            fullNameMr: d.fullNameMr,
-            dobDay: d.dobDay,
-            dobMonth: d.dobMonth,
-            dobYear: d.dobYear,
-            gender: d.gender,
-            whatsappNumber: d.whatsappNumber,
-            farmerId: d.farmerId,
-            aadhaarNumber: d.aadhaarNumber,
-            addressEn: d.addressEn,
-            villageEn: d.villageEn,
-            tehsilEn: d.tehsilEn,
-            districtEn: d.districtEn,
-            pincode: d.pincode,
-            villageMr: d.villageMr,
-            tehsilMr: d.tehsilMr,
-            districtMr: d.districtMr,
-            lands: d.landDetails && d.landDetails.length > 0 ? d.landDetails.map((l: any, i: number) => ({
-              id: `land-${i + 1}`,
-              district: l.district,
-              taluka: l.taluka,
-              village: l.village,
-              gatNo: l.gatNo,
-              khateNo: l.khateNo,
-              areaHaR: l.areaHaR,
-            })) : [],
-          },
-          rawPdfText: '',
-          totalPages: 1,
-          extractedPhotoUrl: null,
-          enrollmentNo: d.farmerId || '',
+        const mappedFormData: Partial<FarmerFormData> = {
+          fullNameEn: d.fullNameEn,
+          fullNameMr: d.fullNameMr,
+          dobDay: d.dobDay,
+          dobMonth: d.dobMonth,
+          dobYear: d.dobYear,
+          gender: d.gender,
+          whatsappNumber: d.whatsappNumber,
+          farmerId: d.farmerId,
+          aadhaarNumber: d.aadhaarNumber,
+          addressEn: d.addressEn,
+          villageEn: d.villageEn,
+          tehsilEn: d.tehsilEn,
+          districtEn: d.districtEn,
+          pincode: d.pincode,
+          villageMr: d.villageMr,
+          tehsilMr: d.tehsilMr,
+          districtMr: d.districtMr,
+          lands: d.landDetails && d.landDetails.length > 0 ? d.landDetails.map((l: any, i: number) => ({
+            id: `land-${i + 1}`,
+            district: l.district,
+            taluka: l.taluka,
+            village: l.village,
+            gatNo: l.gatNo,
+            khateNo: l.khateNo,
+            areaHaR: l.areaHaR,
+          })) : [],
         };
+        if (hasMeaningfulFarmerData(mappedFormData)) {
+          return {
+            formData: mappedFormData,
+            rawPdfText: '',
+            totalPages: 1,
+            extractedPhotoUrl: null,
+            enrollmentNo: d.farmerId || '',
+          };
+        }
       }
     }
   } catch (aiErr) {
-    console.warn('Gemini parse error:', aiErr);
+    console.warn('Gemini parse unavailable:', aiErr);
   }
 
   return {
@@ -523,22 +572,11 @@ async function parsePdfLocally(file: File): Promise<ParsedFarmerRegistrationData
     formData.addressEn = '';
   }
 
-  // 11. Extract Photograph from Page 1
-  let extractedPhotoUrl: string | null = null;
-  try {
-    extractedPhotoUrl = await extractPhotoFromDocument(file);
-    if (extractedPhotoUrl) {
-      formData.photoUrl = extractedPhotoUrl;
-    }
-  } catch (photoErr) {
-    console.warn('Photo extraction error:', photoErr);
-  }
-
   return {
     formData,
     rawPdfText: fullText,
     totalPages,
-    extractedPhotoUrl,
+    extractedPhotoUrl: null,
     enrollmentNo,
   };
 }
