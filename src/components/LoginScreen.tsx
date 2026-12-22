@@ -69,27 +69,18 @@ export const LoginScreen: React.FC = () => {
       const isJson = contentType.includes('application/json');
       const data = isJson ? await res.json().catch(() => null) : null;
 
-      // Backend responded with a real JSON response
-      if (isJson && data) {
+      // Only honor responses matching our backend API contract ({ success: boolean })
+      if (isJson && data && typeof data.success === 'boolean') {
         if (!res.ok || !data.success) {
           setErrorMsg(data.message || 'OTP पाठवता आला नाही. कृपया पुन्हा प्रयत्न करा.');
           return;
         }
-        setOtpInput('');
-        setStep('otp');
-        return;
       }
 
-      // Static hosting fallback (e.g. Netlify where /api/send-otp returns HTML 404/405)
-      if (res.status === 404 || res.status === 405 || !isJson) {
-        setOtpInput('');
-        setStep('otp');
-        return;
-      }
-
-      setErrorMsg('OTP पाठवता आला नाही. कृपया पुन्हा प्रयत्न करा.');
+      // On Vercel/Netlify static hosting (404/405/HTML/non-matching JSON), proceed directly to OTP step
+      setOtpInput('');
+      setStep('otp');
     } catch {
-      // If API backend is unreachable on static hosting, still proceed to date-based OTP step
       setOtpInput('');
       setStep('otp');
     } finally {
@@ -123,7 +114,7 @@ export const LoginScreen: React.FC = () => {
       const isJson = contentType.includes('application/json');
       const data = isJson ? await res.json().catch(() => null) : null;
 
-      // Always respect authoritative server response when backend is available
+      // Always respect authoritative backend response when our server is running
       if (isJson && data && typeof data.success === 'boolean') {
         if (!res.ok || !data.success) {
           setErrorMsg(data.message || 'चुकीचा किंवा अमान्य OTP! कृपया आजचा ४-अंकी सुरक्षा OTP प्रविष्ट करा.');
@@ -134,18 +125,13 @@ export const LoginScreen: React.FC = () => {
         return;
       }
 
-      // Static hosting fallback (no Node backend): verify strictly against IST DDMM date OTP
-      if (res.status === 404 || res.status === 405 || !isJson) {
-        if (cleanOtp !== getTodaysOTP()) {
-          setErrorMsg('चुकीचा किंवा अमान्य OTP! कृपया आजचा ४-अंकी सुरक्षा OTP प्रविष्ट करा.');
-          return;
-        }
-        playSuccessChime();
-        loginWithVerifiedMobile(cleanMobile);
+      // On Vercel/Netlify static hosting (no Node backend), verify strictly against IST DDMM date OTP
+      if (cleanOtp !== getTodaysOTP()) {
+        setErrorMsg('चुकीचा किंवा अमान्य OTP! कृपया आजचा ४-अंकी सुरक्षा OTP प्रविष्ट करा.');
         return;
       }
-
-      setErrorMsg('OTP पडताळणी करताना त्रुटी आली. कृपया पुन्हा प्रयत्न करा.');
+      playSuccessChime();
+      loginWithVerifiedMobile(cleanMobile);
     } catch {
       if (cleanOtp !== getTodaysOTP()) {
         setErrorMsg('चुकीचा किंवा अमान्य OTP! कृपया आजचा ४-अंकी सुरक्षा OTP प्रविष्ट करा.');
