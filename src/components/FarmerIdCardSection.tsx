@@ -456,16 +456,17 @@ export const FarmerIdCardSection: React.FC = () => {
       }
 
       if (parsedCards.length > 0) {
+        const isCurrentlyBlank = cards.length === 1 && !cards[0].farmerId && !cards[0].fullNameEn;
+        const baseCount = isCurrentlyBlank ? 0 : cards.length;
+        const newTotal = Math.min(5, baseCount + parsedCards.length);
+        const targetIdx = Math.max(0, newTotal - 1);
+
         setCards((prev) => {
           const isBlank = prev.length === 1 && !prev[0].farmerId && !prev[0].fullNameEn;
           const base = isBlank ? [] : prev;
-          const combined = [...base, ...parsedCards].slice(0, 5);
-          return combined;
+          return [...base, ...parsedCards].slice(0, 5);
         });
 
-        // Set active card index to the newly loaded card
-        const newTotal = Math.min(5, (cards[0]?.farmerId ? cards.length : 0) + parsedCards.length);
-        const targetIdx = Math.max(0, newTotal - 1);
         setActiveCardIndex(targetIdx);
         syncDobDropdowns(parsedCards[0]?.dob);
 
@@ -473,7 +474,19 @@ export const FarmerIdCardSection: React.FC = () => {
           setOriginalPhotoUrl(parsedCards[0].photoUrl);
         }
 
-        if (newTotal === 1) {
+        const firstHasDetails = Boolean(
+          parsedCards[0]?.farmerId ||
+          parsedCards[0]?.fullNameEn ||
+          parsedCards[0]?.fullNameMr ||
+          parsedCards[0]?.mobile
+        );
+
+        if (!firstHasDetails && parsedCards[0]?.photoUrl) {
+          setUploadStatus({
+            text: 'PDF मधून फक्त फोटो सापडला आहे. ही स्कॅन केलेली (image) PDF असल्यास कृपया माहिती फॉर्ममध्ये मॅन्युअली भरा.',
+            isError: true,
+          });
+        } else if (newTotal === 1) {
           setUploadStatus({
             text: 'यशस्वी! पहिली PDF लोड झाली आहे. आता खाली दिलेल्या पिवळ्या बटणावर क्लिक करून "दुसरी PDF" अपलोड करा!',
           });
@@ -1514,7 +1527,7 @@ export const FarmerIdCardSection: React.FC = () => {
           onSubmit={async (password: string) => {
             if (pendingPasswordFile) {
               try {
-                const parsed = await parseFarmerRegistrationPdf(pendingPasswordFile);
+                const parsed = await parseFarmerRegistrationPdf(pendingPasswordFile, password);
                 if (parsed?.formData) {
                   const newCard = createFarmerCardFromParsed(parsed, activeCardIndex + 1);
                   setCards((prev) => {

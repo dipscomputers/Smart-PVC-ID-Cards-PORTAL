@@ -142,27 +142,24 @@ function hasMeaningfulFarmerData(data?: Partial<FarmerFormData>): boolean {
  * HD processing never cancels or discards extracted form data (works on
  * Vercel/Netlify static hosting as well as full-stack deployments).
  */
-export async function parseFarmerRegistrationPdf(file: File): Promise<ParsedFarmerRegistrationData> {
-  // Start photo extraction in parallel (never blocks/cancels text parsing)
-  const photoPromise = extractPhotoFromDocument(file).catch((err) => {
-    console.warn('Photo extract error:', err);
-    return null;
-  });
-
+export async function parseFarmerRegistrationPdf(file: File, password?: string): Promise<ParsedFarmerRegistrationData> {
   let bestResult: ParsedFarmerRegistrationData | null = null;
 
-  // 1. Primary: full local browser PDF.js text + table parser (no photo work inside)
+  // 1. Primary: full local browser PDF.js text + table parser (runs first without competing with photo render)
   try {
     const localTimeout = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Local parser timeout')), 12000)
+      setTimeout(() => reject(new Error('Local parser timeout')), 15000)
     );
-    const clientResult = await Promise.race([parsePdfLocally(file), localTimeout]);
+    const clientResult = await Promise.race([parsePdfLocally(file, password), localTimeout]);
     if (hasMeaningfulFarmerData(clientResult.formData)) {
       bestResult = clientResult;
     } else if (clientResult.rawPdfText && clientResult.rawPdfText.trim().length > 0) {
       bestResult = clientResult;
     }
-  } catch (clientErr) {
+  } catch (clientErr: any) {
+    if (clientErr?.name === 'PasswordException' || clientErr?.message?.toLowerCase?.().includes('password')) {
+      throw clientErr;
+    }
     console.warn('Client PDF text parse error:', clientErr);
   }
 
@@ -192,7 +189,14 @@ export async function parseFarmerRegistrationPdf(file: File): Promise<ParsedFarm
     }
   }
 
-  const extractedPhotoUrl = (await photoPromise) || bestResult?.extractedPhotoUrl || null;
+  // 4. Extract photo after text parsing completes so the PDF worker is never contended
+  let extractedPhotoUrl: string | null = bestResult?.extractedPhotoUrl || null;
+  if (!extractedPhotoUrl) {
+    extractedPhotoUrl = await extractPhotoFromDocument(file).catch((err) => {
+      console.warn('Photo extract error:', err);
+      return null;
+    });
+  }
 
   if (bestResult) {
     return {
@@ -319,44 +323,57 @@ async function parseFarmerPdfViaServer(file: File): Promise<ParsedFarmerRegistra
   };
 }
 
-async function parsePdfLocally(file: File): Promise<ParsedFarmerRegistrationData> {
+async function parsePdfLocally(file: File, password?: string): Promise<ParsedFarmerRegistrationData> {
   const pdfjsLib = await getPdfJs();
   const arrayBuffer = await file.arrayBuffer();
 
   const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(arrayBuffer),
+    password: password || undefined,
     useSystemFonts: true,
+    cMapUrl: `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version}/cmaps/`,
+    cMapPacked: true,
   });
 
   const pdf = await loadingTask.promise;
   const totalPages = pdf.numPages;
 
   let fullText = '';
+  let rawStreamText = '';
   const pageTexts: string[] = [];
   const allPageLines: string[][] = [];
+  const rawPageStreams: string[] = [];
 
   for (let i = 1; i <= Math.min(totalPages, 6); i++) {
     const page = await pdf.getPage(i);
     const content = await page.getTextContent();
     const reconstructed = reconstructPageText(content.items as any[]);
+    const rawStream = (content.items as any[])
+      .map((it) => (it && typeof it.str === 'string' ? it.str : ''))
+      .filter(Boolean)
+      .join(' ');
     pageTexts.push(reconstructed.fullText);
     allPageLines.push(reconstructed.lines);
+    rawPageStreams.push(rawStream);
     fullText += reconstructed.fullText + '\n';
+    rawStreamText += rawStream + '\n';
   }
 
   const formData: Partial<FarmerFormData> = {};
+  const matchEither = (re: RegExp): RegExpMatchArray | null =>
+    fullText.match(re) || rawStreamText.match(re);
 
   // 1. Direct Farmer ID match (Strict extraction: e.g. 80368738190)
-  const idMatch = fullText.match(/Farmer\s*ID\s*[:\s]*(\d{9,14})/i) ||
-    fullText.match(/Farmer\s*ID[^\d]*(\d{9,14})/i);
+  const idMatch = matchEither(/Farmer\s*ID\s*[:\s]*(\d{9,14})/i) ||
+    matchEither(/Farmer\s*ID[^\d]*(\d{9,14})/i);
   if (idMatch) {
     formData.farmerId = idMatch[1].trim();
   }
 
   // 2. Farmer Enrollment Number (e.g. 27_499_3995_530706_005004)
   let enrollmentNo = '';
-  const enrollMatch = fullText.match(/Farmer\s*Enrol?l?ment\s*number\s*[:\s]*([0-9_]+)/i) ||
-    fullText.match(/Enrol?l?ment\s*number\s*[:\s]*([0-9_]+)/i);
+  const enrollMatch = matchEither(/Farmer\s*Enrol?l?ment\s*number\s*[:\s]*([0-9_]+)/i) ||
+    matchEither(/Enrol?l?ment\s*number\s*[:\s]*([0-9_]+)/i);
   if (enrollMatch) {
     enrollmentNo = enrollMatch[1].trim();
     formData.applicationNo = enrollmentNo;
@@ -369,29 +386,31 @@ async function parsePdfLocally(file: File): Promise<ParsedFarmerRegistrationData
   }
 
   // 3. Farmer Name in English (as per Aadhaar in English)
-  // e.g. "Farmer Name as per Aadhaar in English Dipak Madhav Khandare"
-  const nameEnMatch = fullText.match(/Farmer(?:\s*Name)?\s*as\s*per\s*Aadhaar\s*(?:in\s*English)?\s*[:\s]*([A-Za-z\s\.\-]+?)(?=\s*Farmer[’']?s?\s*Name|\s*Gender|\s*Caste|\s*Date|\n|$)/i) ||
-    fullText.match(/Farmer\s*Name[A-Za-z\s]*?in\s*English\s*[:\s]*([A-Za-z\s]{3,50})/i);
-  if (nameEnMatch) {
+  const nameEnMatch =
+    fullText.match(/Farmer(?:\s*Name)?\s*as\s*per\s*Aadhaar\s*(?:in\s*English)?\s*[:\s]*([A-Za-z\s\.\-]+?)(?=\s*Farmer[’']?s?\s*Name|\s*Gender|\s*Caste|\s*Date|\n|$)/i) ||
+    rawStreamText.match(/Farmer(?:\s*Name)?\s*as\s*per\s*Aadhaar\s*(?:in\s*English)?\s*[:\s]*([A-Za-z\s\.\-]+?)(?=\s*Farmer[’']?s?\s*Name|\s*Gender|\s*Caste|\s*Date|\n|$)/i) ||
+    matchEither(/Farmer\s*Name[A-Za-z\s]*?in\s*English\s*[:\s]*([A-Za-z\s]{3,50})/i);
+  if (nameEnMatch && nameEnMatch[1].trim()) {
     formData.fullNameEn = nameEnMatch[1].trim().replace(/\s+/g, ' ');
   } else {
-    const sigNameMatch = fullText.match(/Farmer\s*Name\s*\n?\s*([A-Za-z\s]{4,50})/i);
-    if (sigNameMatch) {
-      formData.fullNameEn = sigNameMatch[1].trim();
+    const sigNameMatch = matchEither(/Farmer\s*Name\s*\n?\s*([A-Za-z\s]{4,50})/i);
+    if (sigNameMatch && sigNameMatch[1].trim()) {
+      formData.fullNameEn = sigNameMatch[1].trim().replace(/\s+/g, ' ');
     }
   }
 
   // 4. Farmer's Name in Local Language (Marathi)
-  // e.g. "Farmer's Name in Local Language दिपक माधव खंदारे"
   let rawMarathiName = '';
-  const nameMrMatch = fullText.match(/Farmer[’']?s?\s*Name\s*in\s*Local\s*Language\s*[:\s]*([\u0900-\u097F\u200C\u200D\s\.\-]+?)(?=\s*Date|\s*Gender|\s*Caste|\s*Age|\s*Identifier|\n|$)/i);
+  const nameMrMatch =
+    fullText.match(/Farmer[’']?s?\s*Name\s*in\s*Local\s*Language\s*[:\s]*([\u0900-\u097F\u200C\u200D\s\.\-]+?)(?=\s*Date|\s*Gender|\s*Caste|\s*Age|\s*Identifier|\n|$)/i) ||
+    rawStreamText.match(/Farmer[’']?s?\s*Name\s*in\s*Local\s*Language\s*[:\s]*([\u0900-\u097F\u200C\u200D\s\.\-]+?)(?=\s*Date|\s*Gender|\s*Caste|\s*Age|\s*Identifier|\n|$)/i);
   if (nameMrMatch && nameMrMatch[1].trim()) {
     rawMarathiName = nameMrMatch[1].trim();
   }
 
   // Fallback to Owner Name in Land table if not captured on Page 1
   if (!rawMarathiName) {
-    const ownerMrMatch = fullText.match(/Owner\s*Name[^\u0900-\u097F]*?([\u0900-\u097F\u200C\u200D\s]{3,50})/i);
+    const ownerMrMatch = matchEither(/Owner\s*Name[^\u0900-\u097F]*?([\u0900-\u097F\u200C\u200D\s]{3,50})/i);
     if (ownerMrMatch && ownerMrMatch[1].trim()) {
       rawMarathiName = ownerMrMatch[1].trim();
     }
@@ -401,7 +420,7 @@ async function parsePdfLocally(file: File): Promise<ParsedFarmerRegistrationData
     (formData.fullNameEn ? transliterateEnglishToMarathi(formData.fullNameEn) : '');
 
   // 5. Gender
-  const genderMatch = fullText.match(/Gender\s*[:\s]*(Male|Female|Transgender|Other|पुरुष|महिला)/i);
+  const genderMatch = matchEither(/Gender\s*[:\s]*(Male|Female|Transgender|Other|पुरुष|महिला)/i);
   if (genderMatch) {
     const g = genderMatch[1].toLowerCase();
     formData.gender = (g.includes('fem') || g.includes('महिला')) ? 'Female' : 'Male';
@@ -410,8 +429,8 @@ async function parsePdfLocally(file: File): Promise<ParsedFarmerRegistrationData
   }
 
   // 6. Date of Birth (DD/MM/YY or DD/MM/YYYY)
-  // e.g. "Date of Birth 20/08/1993 Age 31"
-  const dobMatch = fullText.match(/Date\s*of\s*Birth\s*[:\s]*(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/i);
+  const dobMatch = matchEither(/Date\s*of\s*Birth\s*[:\s]*(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/i) ||
+    matchEither(/DOB\s*[:\s]*(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/i);
   if (dobMatch) {
     formData.dobDay = dobMatch[1].padStart(2, '0');
     formData.dobMonth = parseMonth(dobMatch[2]);
@@ -424,34 +443,33 @@ async function parsePdfLocally(file: File): Promise<ParsedFarmerRegistrationData
   }
 
   // 7. Contact / Mobile Number (Strict 10-digits validation)
-  // e.g. "Mobile Number 9049102035"
-  const mobileMatch = fullText.match(/Mobile\s*(?:Number)?\s*[:\s]*([6-9]\d{9})/i) ||
-    fullText.match(/\b([6-9]\d{9})\b/);
+  const mobileMatch = matchEither(/Mobile\s*(?:Number)?\s*[:\s]*([6-9]\d{9})/i) ||
+    matchEither(/\b([6-9]\d{9})\b/);
   if (mobileMatch) {
     formData.whatsappNumber = mobileMatch[1];
   }
 
   // 8. Aadhaar Number
-  const aadhaarMatch = fullText.match(/(?:Aadhaar|UID)[^\d]*(\d{4}\s?\d{4}\s?\d{4})/i);
+  const aadhaarMatch = matchEither(/(?:Aadhaar|UID)[^\d]*(\d{4}\s?\d{4}\s?\d{4})/i);
   if (aadhaarMatch) {
     formData.aadhaarNumber = aadhaarMatch[1].replace(/\s+/g, ' ');
   }
 
   // 9. Residential Details (Address)
   let parsedAddressEn = '';
-  const addrEnMatch = fullText.match(/Address\s*In\s*English\s*[:\s]*([A-Za-z0-9\s\.\,\-]+?)(?=\s*Address\s*In\s*Local|\s*Farmer\s*type|\n|$)/i);
+  const addrEnMatch =
+    fullText.match(/Address\s*In\s*English\s*[:\s]*([A-Za-z0-9\s\.\,\-\/]+?)(?=\s*Address\s*In\s*Local|\s*Farmer\s*type|\n|$)/i) ||
+    rawStreamText.match(/Address\s*In\s*English\s*[:\s]*([A-Za-z0-9\s\.\,\-\/]+?)(?=\s*Address\s*In\s*Local|\s*Farmer\s*type|\n|$)/i);
   if (addrEnMatch) {
     parsedAddressEn = addrEnMatch[1].trim().replace(/\s+/g, ' ');
   }
 
-  const addrMrMatch = fullText.match(/Address\s*In\s*Local\s*Language\s*[:\s]*([\u0900-\u097F0-9\s\.\,\-]+?)(?=\s*Farmer\s*type|\s*Occupations|\n|$)/i);
+  const addrMrMatch = matchEither(/Address\s*In\s*Local\s*Language\s*[:\s]*([\u0900-\u097F0-9\s\.\,\-]+?)(?=\s*Farmer\s*type|\s*Occupations|\n|$)/i);
   if (addrMrMatch) {
     formData.villageMr = addrMrMatch[1].trim().replace(/\s+/g, ' ');
   }
 
   // 10. LAND OWNERSHIP DETAILS (Dynamic multi-page & multi-row extraction)
-  // Table row layout in AgriStack:
-  // MAHARASHTRA WASHIM Malegaon Somthana 126 * दिपक माधव खंदारे माधव खंदारे Single Single 1.060000, 1.060000,
   const lands: LandDetail[] = [];
   let detectedDistrict = '';
   let detectedTaluka = '';
@@ -464,8 +482,8 @@ async function parsePdfLocally(file: File): Promise<ParsedFarmerRegistrationData
     if (dMatch) detectedDistrict = dMatch[1].trim().toUpperCase();
   }
 
-  // Search through all lines across all pages
-  const allCandidateLines = allPageLines.flat();
+  // Search through both reconstructed lines and raw page streams across all pages
+  const allCandidateLines = [...allPageLines.flat(), ...rawPageStreams];
   let landCount = 1;
 
   for (const rawLine of allCandidateLines) {
@@ -519,8 +537,8 @@ async function parsePdfLocally(file: File): Promise<ParsedFarmerRegistrationData
     }
   }
 
-  // Cross-page global search for any unparsed land rows in cleaned fullText
-  const cleanedFullText = cleanTableWrapping(fullText);
+  // Cross-page global search for any unparsed land rows in cleaned text (both reconstructed and raw stream)
+  const cleanedFullText = cleanTableWrapping(fullText + '\n' + rawStreamText);
   const globalRowRegex = /([A-Za-z\s\.\-]{3,25})\s+(\d{1,5})\s+\*[\s\S]*?(\d+\.\d+)\s*,/gi;
   let gMatch: RegExpExecArray | null;
   while ((gMatch = globalRowRegex.exec(cleanedFullText)) !== null) {
@@ -547,9 +565,9 @@ async function parsePdfLocally(file: File): Promise<ParsedFarmerRegistrationData
   formData.villageEn = detectedVillage;
   formData.tehsilEn = detectedTaluka || 'Malegaon';
   formData.districtEn = detectedDistrict || 'WASHIM';
-  formData.pincode = fullText.match(/\b(44\d{4})\b/)?.[1] || '444504';
+  formData.pincode = matchEither(/\b(44\d{4})\b/)?.[1] || '444504';
 
-  const vMr = fullText.match(/रा[\.\s]+([\u0900-\u097F]+)/i)?.[1] || transliterateEnglishToMarathi(detectedVillage);
+  const vMr = matchEither(/रा[\.\s]+([\u0900-\u097F]+)/i)?.[1] || transliterateEnglishToMarathi(detectedVillage);
   formData.villageMr = vMr || 'सोमठाणा';
   formData.tehsilMr = transliterateEnglishToMarathi(formData.tehsilEn) || 'मालेगाव';
   formData.districtMr = transliterateEnglishToMarathi(formData.districtEn) || 'वाशीम';

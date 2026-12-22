@@ -22,9 +22,9 @@ import jsPDF from 'jspdf';
 
 // PDF.js import
 import * as pdfjsLib from 'pdfjs-dist';
+import { ensurePdfWorker } from '../utils/pdfWorkerInit';
 
-// Set PDF.js worker
-pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version || '3.11.174'}/pdf.worker.min.js`;
+ensurePdfWorker();
 
 interface PdfResizerSectionProps {
   onBackToPhoto?: () => void;

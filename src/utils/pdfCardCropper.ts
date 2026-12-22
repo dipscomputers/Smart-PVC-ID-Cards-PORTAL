@@ -1,7 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
+import { ensurePdfWorker } from './pdfWorkerInit';
 
-// Configure the worker for pdfjs-dist
-pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
+ensurePdfWorker();
 
 export interface CropBox {
   x: number; // Percentage (0 - 100)
@@ -110,11 +110,13 @@ export async function renderPdfPagesToCanvases(
 ): Promise<{ canvases: HTMLCanvasElement[]; numPages: number }> {
   const arrayBuffer = await file.arrayBuffer();
 
+  ensurePdfWorker();
   const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(arrayBuffer),
     password: password || undefined,
-    cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/cmaps/',
+    cMapUrl: `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version}/cmaps/`,
     cMapPacked: true,
+    useSystemFonts: true,
   });
 
   try {
@@ -173,11 +175,13 @@ export async function renderPdfFileToCanvas(
 ): Promise<HTMLCanvasElement> {
   const arrayBuffer = await file.arrayBuffer();
 
+  ensurePdfWorker();
   const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(arrayBuffer),
     password: password || undefined,
-    cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/cmaps/',
+    cMapUrl: `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version}/cmaps/`,
     cMapPacked: true,
+    useSystemFonts: true,
   });
 
   try {
