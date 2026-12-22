@@ -224,7 +224,7 @@ export const AadhaarCardSection: React.FC = () => {
 
       if (mode === 'all-on-one-page' && cards.length > 1) {
         const rowGap = 3.0;
-        const startTop = 6.0;
+        const startTop = 10.0;
 
         const maxCardsOnPage = Math.min(cards.length, 5);
         for (let i = 0; i < maxCardsOnPage; i++) {
@@ -423,7 +423,7 @@ export const AadhaarCardSection: React.FC = () => {
                 ✂️ बॉक्समध्ये १००% एज-टू-एज फिटिंग
               </span>
               <span className="flex items-center gap-1 bg-white/10 px-3 py-1 rounded-full border border-white/15">
-                🖨️ 1-क्लिक A4 प्रिंट (6mm Top Margin)
+                🖨️ 1-क्लिक A4 प्रिंट (10mm Top Margin)
               </span>
             </div>
           </div>
@@ -666,6 +666,16 @@ export const AadhaarCardSection: React.FC = () => {
       {activeCard && (
         <div id="printable-aadhaar-a4-sheet" className="hidden">
           <div className="a4-print-sheet">
+            <div
+              className="a4-top-spacer-10mm"
+              style={{
+                width: '100%',
+                height: '10mm',
+                minHeight: '10mm',
+                maxHeight: '10mm',
+                flexShrink: 0,
+              }}
+            />
             <div className="a4-cards-row">
               <div className="card-scaled-box">
                 {activeCard.frontCardUrl ? (
