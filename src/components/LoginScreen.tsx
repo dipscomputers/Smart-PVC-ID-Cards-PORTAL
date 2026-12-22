@@ -1,21 +1,21 @@
 import React, { useState, useEffect } from 'react';
-import { Lock, User, Eye, EyeOff, ShieldCheck, Phone, Sparkles, KeyRound, ArrowLeft, CheckCircle2, ShieldAlert, Calendar, Clock } from 'lucide-react';
+import { ShieldCheck, Phone, Sparkles, KeyRound, ArrowLeft, ShieldAlert, Calendar, Clock } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { playClickSound, playSuccessChime } from '../utils/soundEffects';
 
 export const USER_LOGO_URL = 'https://blogger.googleusercontent.com/img/a/AVvXsEgnbNMNM_EqpDyQSqW9ncSuuuTWPL4O3qTCxY6bRvfwp5r83CtUsP0FYf19hveo9KcTlvujYd5Wobnjz1nRO0-ZolOim5gRImhZQmhKHIWcrqKf6RDoQVoYwrgUxT0a6SPdBs975K3dLArV9nocqTXzCaJ92561kvcyQXbbvUSh5TwkHp7wSixT1fs-kDAR=s1600';
 
+const MOBILE_REGEX = /^[6-9]\d{9}$/;
+
 export const LoginScreen: React.FC = () => {
-  const { validateCredentials, verifyOTPAndLogin, autoLogoutNotice, clearAutoLogoutNotice } = useAuth();
+  const { loginWithVerifiedMobile, autoLogoutNotice, clearAutoLogoutNotice } = useAuth();
 
-  // Step 1 or Step 2 state
-  const [step, setStep] = useState<'credentials' | 'otp'>('credentials');
+  // Step 1 (mobile number) or Step 2 (OTP verification)
+  const [step, setStep] = useState<'mobile' | 'otp'>('mobile');
 
-  const [usernameInput, setUsernameInput] = useState('');
-  const [passwordInput, setPasswordInput] = useState('');
+  const [mobileInput, setMobileInput] = useState('');
   const [otpInput, setOtpInput] = useState('');
 
-  const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
@@ -31,70 +31,90 @@ export const LoginScreen: React.FC = () => {
   }, []);
 
   const formattedDate = currentDateTime.toLocaleDateString('en-GB', {
+    timeZone: 'Asia/Kolkata',
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
   });
 
   const formattedTime = currentDateTime.toLocaleTimeString('en-US', {
+    timeZone: 'Asia/Kolkata',
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
     hour12: true,
   });
 
-  // Handle Step 1: Credential Submission
-  const handleCredentialSubmit = (e: React.FormEvent) => {
+  // Handle Step 1: Mobile Number Submission
+  const handleMobileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     playClickSound();
     setErrorMsg('');
 
-    if (!usernameInput.trim()) {
-      setErrorMsg('कृपया युझर आयडी प्रविष्ट करा!');
-      return;
-    }
-    if (!passwordInput.trim()) {
-      setErrorMsg('कृपया पासवर्ड प्रविष्ट करा!');
+    const cleanMobile = mobileInput.replace(/\D/g, '');
+    if (!MOBILE_REGEX.test(cleanMobile)) {
+      setErrorMsg('कृपया वैध १०-अंकी मोबाईल नंबर प्रविष्ट करा!');
       return;
     }
 
     setIsLoading(true);
+    try {
+      const res = await fetch('/api/send-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: cleanMobile }),
+      });
+      const data = await res.json().catch(() => null);
 
-    setTimeout(() => {
-      const res = validateCredentials(usernameInput, passwordInput);
-      setIsLoading(false);
-      if (res.success) {
-        setStep('otp');
-        setErrorMsg('');
-        setOtpInput('');
-      } else {
-        setErrorMsg(res.message);
+      if (!res.ok || !data?.success) {
+        setErrorMsg(data?.message || 'OTP पाठवता आला नाही. कृपया पुन्हा प्रयत्न करा.');
+        return;
       }
-    }, 350);
+
+      setOtpInput('');
+      setStep('otp');
+    } catch {
+      setErrorMsg('सर्व्हरशी संपर्क होऊ शकला नाही. कृपया इंटरनेट तपासा व पुन्हा प्रयत्न करा.');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   // Handle Step 2: OTP Submission
-  const handleOtpSubmit = (e: React.FormEvent) => {
+  const handleOtpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     playClickSound();
     setErrorMsg('');
 
-    if (!otpInput.trim() || otpInput.trim().length < 4) {
+    const cleanMobile = mobileInput.replace(/\D/g, '');
+    const cleanOtp = otpInput.replace(/\D/g, '');
+
+    if (cleanOtp.length !== 4) {
       setErrorMsg('कृपया ४ अंकी सुरक्षा OTP टाका!');
       return;
     }
 
     setIsLoading(true);
+    try {
+      const res = await fetch('/api/verify-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: cleanMobile, otp: cleanOtp }),
+      });
+      const data = await res.json().catch(() => null);
 
-    setTimeout(() => {
-      const res = verifyOTPAndLogin(usernameInput, passwordInput, otpInput);
-      setIsLoading(false);
-      if (res.success) {
-        playSuccessChime();
-      } else {
-        setErrorMsg(res.message);
+      if (!res.ok || !data?.success) {
+        setErrorMsg(data?.message || 'चुकीचा किंवा अमान्य OTP! कृपया पुन्हा तपासा.');
+        return;
       }
-    }, 350);
+
+      playSuccessChime();
+      loginWithVerifiedMobile(cleanMobile);
+    } catch {
+      setErrorMsg('OTP पडताळणी करताना त्रुटी आली. कृपया पुन्हा प्रयत्न करा.');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   return (
@@ -188,10 +208,7 @@ export const LoginScreen: React.FC = () => {
           {/* Header Title with Conditional Badges */}
           <div className="flex items-start justify-between gap-4">
             <div>
-              {/* Conditional Badges:
-                  Step 1 (credentials): 'DIPs Computers, Shirpur Jain' badge
-                  Step 2 (otp): Prominent LARGER Real-time Date and Time badge */}
-              {step === 'credentials' ? (
+              {step === 'mobile' ? (
                 <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-[11px] font-bold text-blue-700 dark:text-blue-300 mb-2 shadow-2xs">
                   <span>DIPs Computers, Shirpur Jain</span>
                 </div>
@@ -206,11 +223,11 @@ export const LoginScreen: React.FC = () => {
               )}
 
               <h2 className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white tracking-tight">
-                {step === 'credentials' ? 'Sign In' : 'Security OTP Verification'}
+                {step === 'mobile' ? 'Sign In' : 'Security OTP Verification'}
               </h2>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-                {step === 'credentials'
-                  ? 'पोर्टलमध्ये प्रवेश करण्यासाठी तुमचा युझर आयडी व पासवर्ड प्रविष्ट करा.'
+                {step === 'mobile'
+                  ? 'पुढील पायरीसाठी तुमचा १०-अंकी मोबाईल नंबर प्रविष्ट करा.'
                   : 'लॉगिन पूर्ण करण्यासाठी आजचा ४-अंकी सुरक्षा OTP प्रविष्ट करा.'}
               </p>
             </div>
@@ -247,64 +264,29 @@ export const LoginScreen: React.FC = () => {
             </div>
           )}
 
-          {/* STEP 1: USER ID & PASSWORD FORM */}
-          {step === 'credentials' && (
-            <form onSubmit={handleCredentialSubmit} className="space-y-5">
-              {/* User ID Field */}
+          {/* STEP 1: MOBILE NUMBER FORM */}
+          {step === 'mobile' && (
+            <form onSubmit={handleMobileSubmit} className="space-y-5">
               <div className="space-y-1.5">
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-                  User Name / ID
+                  Register Mobile Number (मोबाईल नंबर)
                 </label>
                 <div className="relative group">
-                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400 group-focus-within:text-blue-600 transition-colors">
-                    <User className="w-4.5 h-4.5" />
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500 dark:text-slate-400 group-focus-within:text-blue-600 transition-colors gap-1.5">
+                    <Phone className="w-4.5 h-4.5" />
+                    <span className="text-sm font-bold border-r border-slate-300 dark:border-slate-600 pr-2">+91</span>
                   </div>
                   <input
-                    type="text"
+                    type="tel"
+                    inputMode="numeric"
+                    autoFocus
                     required
-                    value={usernameInput}
-                    onChange={(e) => setUsernameInput(e.target.value)}
-                    placeholder="युझर आयडी प्रविष्ट करा"
-                    className="w-full pl-11 pr-4 py-3.5 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-semibold text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white dark:focus:bg-slate-800 transition-all duration-200"
+                    maxLength={10}
+                    value={mobileInput}
+                    onChange={(e) => setMobileInput(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                    placeholder="१०-अंकी मोबाईल नंबर टाका"
+                    className="w-full pl-20 pr-4 py-3.5 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-base font-mono font-bold tracking-wider text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white dark:focus:bg-slate-800 transition-all duration-200"
                   />
-                </div>
-              </div>
-
-              {/* Password Field */}
-              <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-                  Password
-                </label>
-                <div className="relative group">
-                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400 group-focus-within:text-blue-600 transition-colors">
-                    <Lock className="w-4.5 h-4.5" />
-                  </div>
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    value={passwordInput}
-                    onChange={(e) => setPasswordInput(e.target.value)}
-                    placeholder="पासवर्ड प्रविष्ट करा"
-                    className="w-full pl-11 pr-20 py-3.5 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-semibold text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white dark:focus:bg-slate-800 transition-all duration-200"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-xs font-bold text-blue-600 dark:text-blue-400 hover:text-blue-700 cursor-pointer transition-transform active:scale-95"
-                    title={showPassword ? 'Hide password' : 'Show password'}
-                  >
-                    {showPassword ? (
-                      <span className="flex items-center gap-1">
-                        <EyeOff className="w-3.5 h-3.5" />
-                        <span>HIDE</span>
-                      </span>
-                    ) : (
-                      <span className="flex items-center gap-1">
-                        <Eye className="w-3.5 h-3.5" />
-                        <span>SHOW</span>
-                      </span>
-                    )}
-                  </button>
                 </div>
               </div>
 
@@ -343,18 +325,21 @@ export const LoginScreen: React.FC = () => {
             </form>
           )}
 
-          {/* STEP 2: PRIVATIZED OTP VERIFICATION FORM WITH PROMINENT DATE & TIME BADGE */}
+          {/* STEP 2: OTP VERIFICATION FORM WITH PROMINENT DATE & TIME BADGE */}
           {step === 'otp' && (
             <form onSubmit={handleOtpSubmit} className="space-y-5 animate-in fade-in slide-in-from-right-4 duration-300">
-              {/* Back to Credentials Link (No line box) */}
+              {/* Back to Mobile Link */}
               <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
                 <button
                   type="button"
-                  onClick={() => setStep('credentials')}
+                  onClick={() => {
+                    setStep('mobile');
+                    setErrorMsg('');
+                  }}
                   className="text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>युझर आयडी/पासवर्ड बदला</span>
+                  <span>मोबाईल नंबर बदला</span>
                 </button>
               </div>
 
@@ -369,11 +354,12 @@ export const LoginScreen: React.FC = () => {
                   </div>
                   <input
                     type="password"
+                    inputMode="numeric"
                     required
                     autoFocus
                     maxLength={4}
                     value={otpInput}
-                    onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
+                    onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
                     placeholder="४-अंकी OTP टाका"
                     className="w-full pl-11 pr-4 py-3.5 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-lg font-mono font-bold tracking-widest text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white dark:focus:bg-slate-800 transition-all duration-200"
                   />

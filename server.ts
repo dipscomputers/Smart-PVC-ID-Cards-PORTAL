@@ -2,9 +2,10 @@ import express from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
-import { transliterateEnglishToMarathi } from './src/utils/marathiTransliterator.js';
+import { transliterateEnglishToMarathi } from './src/utils/marathiTransliterator.ts';
 
 dotenv.config();
 
@@ -18,13 +19,271 @@ const portArgIdx = process.argv.indexOf('--port');
 if (portArgIdx !== -1 && process.argv[portArgIdx + 1]) {
   parsedPort = parseInt(process.argv[portArgIdx + 1], 10);
 }
-const PORT = parsedPort;
+const PORT = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
 
 app.use(express.json({ limit: '25mb' }));
 
 // Health check endpoint for host and container liveness
 app.get('/health', (req, res) => {
   res.status(200).send('OK');
+});
+
+// In-memory OTP store with expiry, cooldown, and attempt limiting
+interface OtpRecord {
+  otpHash: string;
+  expiresAt: number;
+  lastSentAt: number;
+  attempts: number;
+}
+const otpStore = new Map<string, OtpRecord>();
+const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_RESEND_COOLDOWN_MS = 30 * 1000; // 30 seconds
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_MAX_STORE_SIZE = 5000;
+const OTP_HMAC_SECRET = crypto.randomBytes(32);
+const MOBILE_REGEX = /^[6-9]\d{9}$/;
+const OTP_REGEX = /^\d{4}$/;
+
+function getTodaysIstDateOtp(): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: '2-digit',
+  }).formatToParts(new Date());
+  const day = parts.find((p) => p.type === 'day')?.value || '';
+  const month = parts.find((p) => p.type === 'month')?.value || '';
+  return `${day}${month}`;
+}
+
+function hashOtp(mobile: string, otp: string): string {
+  return crypto.createHmac('sha256', OTP_HMAC_SECRET).update(`${mobile}:${otp}`).digest('hex');
+}
+
+function cleanupExpiredOtps() {
+  const now = Date.now();
+  for (const [key, rec] of otpStore.entries()) {
+    if (now > rec.expiresAt + 60_000) {
+      otpStore.delete(key);
+    }
+  }
+}
+
+async function sendSmsOtp(mobile: string, otp: string): Promise<{ configured: boolean; delivered: boolean; provider?: string; error?: string }> {
+  const fast2smsKey = (process.env.FAST2SMS_API_KEY || '').trim();
+  if (fast2smsKey) {
+    try {
+      const response = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+        method: 'POST',
+        headers: {
+          authorization: fast2smsKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          route: 'otp',
+          variables_values: otp,
+          flash: 0,
+          numbers: mobile,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const data: any = await response.json().catch(() => null);
+      if (response.ok && data?.return === true) {
+        return { configured: true, delivered: true, provider: 'fast2sms' };
+      }
+      return {
+        configured: true,
+        delivered: false,
+        provider: 'fast2sms',
+        error: data?.message?.[0] || data?.message || 'SMS gateway rejected the request',
+      };
+    } catch (err: any) {
+      return {
+        configured: true,
+        delivered: false,
+        provider: 'fast2sms',
+        error: err?.message || 'Failed to reach SMS gateway',
+      };
+    }
+  }
+
+  const msg91Key = (process.env.MSG91_AUTH_KEY || '').trim();
+  const msg91TemplateId = (process.env.MSG91_TEMPLATE_ID || '').trim();
+  if (msg91Key && msg91TemplateId) {
+    try {
+      const url = new URL('https://control.msg91.com/api/v5/otp');
+      url.searchParams.set('template_id', msg91TemplateId);
+      url.searchParams.set('mobile', `91${mobile}`);
+      url.searchParams.set('otp', otp);
+      const response = await fetch(url.toString(), {
+        method: 'POST',
+        headers: {
+          authkey: msg91Key,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+      const data: any = await response.json().catch(() => null);
+      if (response.ok && data?.type === 'success') {
+        return { configured: true, delivered: true, provider: 'msg91' };
+      }
+      return {
+        configured: true,
+        delivered: false,
+        provider: 'msg91',
+        error: data?.message || 'SMS gateway rejected the request',
+      };
+    } catch (err: any) {
+      return {
+        configured: true,
+        delivered: false,
+        provider: 'msg91',
+        error: err?.message || 'Failed to reach SMS gateway',
+      };
+    }
+  }
+
+  return { configured: false, delivered: false };
+}
+
+// Initiate OTP step for any valid 10-digit Indian mobile number using current IST DDMM date OTP
+app.post('/api/send-otp', async (req, res) => {
+  try {
+    cleanupExpiredOtps();
+    const rawMobile = typeof req.body?.mobile === 'string' ? req.body.mobile.replace(/\D/g, '') : '';
+    if (!MOBILE_REGEX.test(rawMobile)) {
+      return res.status(400).json({
+        success: false,
+        message: 'कृपया वैध १०-अंकी मोबाईल नंबर प्रविष्ट करा!',
+      });
+    }
+
+    const now = Date.now();
+    const existing = otpStore.get(rawMobile);
+    if (!existing && otpStore.size >= OTP_MAX_STORE_SIZE) {
+      return res.status(429).json({
+        success: false,
+        message: 'सध्या अनेक OTP विनंत्या सुरू आहेत. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा.',
+      });
+    }
+    const smsConfigured = Boolean(
+      (process.env.FAST2SMS_API_KEY || '').trim() ||
+      ((process.env.MSG91_AUTH_KEY || '').trim() && (process.env.MSG91_TEMPLATE_ID || '').trim())
+    );
+    if (smsConfigured && existing && now - existing.lastSentAt < OTP_RESEND_COOLDOWN_MS) {
+      const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - existing.lastSentAt)) / 1000);
+      return res.status(429).json({
+        success: false,
+        retryAfterSeconds: waitSec,
+        message: `कृपया ${waitSec} सेकंदांनंतर पुन्हा प्रयत्न करा.`,
+      });
+    }
+
+    const todaysOtp = getTodaysIstDateOtp();
+    otpStore.set(rawMobile, {
+      otpHash: hashOtp(rawMobile, todaysOtp),
+      expiresAt: now + OTP_EXPIRY_MS,
+      lastSentAt: now,
+      attempts: 0,
+    });
+
+    const smsResult = await sendSmsOtp(rawMobile, todaysOtp);
+
+    if (smsResult.configured && !smsResult.delivered) {
+      console.error('SMS OTP delivery failed:', smsResult.error);
+      otpStore.delete(rawMobile);
+      return res.status(502).json({
+        success: false,
+        message: 'SMS पाठवताना अडचण आली. कृपया पुन्हा प्रयत्न करा.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
+      cooldownSeconds: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000),
+    });
+  } catch (err) {
+    console.error('Error in /api/send-otp:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'OTP पाठवताना त्रुटी आली. कृपया पुन्हा प्रयत्न करा.',
+    });
+  }
+});
+
+// Verify 4-digit OTP strictly against today's IST date (DDMM)
+app.post('/api/verify-otp', (req, res) => {
+  try {
+    cleanupExpiredOtps();
+    const rawMobile = typeof req.body?.mobile === 'string' ? req.body.mobile.replace(/\D/g, '') : '';
+    const rawOtp = typeof req.body?.otp === 'string' ? req.body.otp.replace(/\D/g, '') : '';
+
+    if (!MOBILE_REGEX.test(rawMobile)) {
+      return res.status(400).json({
+        success: false,
+        message: 'कृपया वैध १०-अंकी मोबाईल नंबर प्रविष्ट करा!',
+      });
+    }
+    if (!OTP_REGEX.test(rawOtp)) {
+      return res.status(400).json({
+        success: false,
+        message: 'कृपया ४ अंकी सुरक्षा OTP टाका!',
+      });
+    }
+
+    const record = otpStore.get(rawMobile);
+    if (!record) {
+      return res.status(400).json({
+        success: false,
+        message: 'कृपया आधी मोबाईल नंबर टाकून पुढील पायरीवर जा.',
+      });
+    }
+
+    if (Date.now() > record.expiresAt) {
+      otpStore.delete(rawMobile);
+      return res.status(400).json({
+        success: false,
+        message: 'OTP सत्राची मुदत संपली आहे! कृपया पुन्हा प्रयत्न करा.',
+      });
+    }
+
+    if (record.attempts >= OTP_MAX_ATTEMPTS) {
+      otpStore.delete(rawMobile);
+      return res.status(429).json({
+        success: false,
+        message: 'अनेक चुकीचे प्रयत्न झाले! कृपया पुन्हा प्रयत्न करा.',
+      });
+    }
+
+    // Always match against the live IST date (DDMM) so the OTP updates automatically at midnight
+    const expectedOtp = getTodaysIstDateOtp();
+    const expectedBuf = Buffer.from(hashOtp(rawMobile, expectedOtp), 'hex');
+    const actualBuf = Buffer.from(hashOtp(rawMobile, rawOtp), 'hex');
+    const matched =
+      expectedBuf.length === actualBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, actualBuf);
+
+    if (!matched) {
+      record.attempts += 1;
+      return res.status(401).json({
+        success: false,
+        message: 'चुकीचा किंवा अमान्य OTP! कृपया आजचा ४-अंकी सुरक्षा OTP प्रविष्ट करा.',
+      });
+    }
+
+    otpStore.delete(rawMobile);
+    return res.json({
+      success: true,
+      mobile: rawMobile,
+      message: 'लॉगिन आणि OTP पडताळणी यशस्वी झाली!',
+    });
+  } catch (err) {
+    console.error('Error in /api/verify-otp:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'OTP पडताळणी करताना त्रुटी आली.',
+    });
+  }
 });
 
 // In-memory cache for translations to preserve free quota
@@ -613,7 +872,12 @@ Return ONLY the Marathi Devanagari text, with no explanations, punctuation, or q
 
 // Setup Vite dev server or static serve
 async function startServer() {
-  const isDev = process.env.NODE_ENV !== 'production';
+  const distPath = path.resolve(__dirname, 'dist');
+  const distIndex = path.join(distPath, 'index.html');
+  const hasDistBuild = fs.existsSync(distIndex);
+  const isDev =
+    process.env.NODE_ENV === 'development' ||
+    (process.env.NODE_ENV !== 'production' && !hasDistBuild);
 
   if (isDev) {
     const { createServer } = await import('vite');
@@ -637,15 +901,23 @@ async function startServer() {
       }
     });
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
+    app.use(express.static(distPath));
     app.get('*', (req, res) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+      res.sendFile(distIndex);
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server listening on http://0.0.0.0:${PORT} (mode: ${isDev ? 'development' : 'production'})`);
+  });
+
+  server.on('error', (err) => {
+    console.error('Server listen error:', err);
+    process.exit(1);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

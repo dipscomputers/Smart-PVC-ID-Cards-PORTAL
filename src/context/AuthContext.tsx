@@ -15,6 +15,7 @@ interface AuthContextType {
   login: (u: string, p: string) => { success: boolean; message: string };
   validateCredentials: (u: string, p: string) => { success: boolean; message: string };
   verifyOTPAndLogin: (u: string, p: string, otp: string) => { success: boolean; message: string };
+  loginWithVerifiedMobile: (mobile: string) => void;
   logout: () => void;
   changePassword: (oldP: string, newP: string) => { success: boolean; message: string };
   resetDefaultCredentials: () => void;
@@ -47,9 +48,13 @@ export const ALLOWED_PASSWORDS = ['Shree@123', 'Dips@123', 'dips123'];
  * Example: 23/01/2026 -> '2301'
  */
 export function getTodaysOTP(): string {
-  const now = new Date();
-  const day = String(now.getDate()).padStart(2, '0');
-  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: '2-digit',
+  }).formatToParts(new Date());
+  const day = parts.find((p) => p.type === 'day')?.value || '';
+  const month = parts.find((p) => p.type === 'month')?.value || '';
   return `${day}${month}`;
 }
 
@@ -222,6 +227,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return credRes;
   };
 
+  const loginWithVerifiedMobile = (mobile: string) => {
+    const cleanMobile = mobile.replace(/\D/g, '').slice(0, 10);
+    const activeUser: AuthUser = {
+      ...DEFAULT_USER,
+      mobile: cleanMobile || DEFAULT_USER.mobile,
+    };
+    setIsAuthenticated(true);
+    setUser(activeUser);
+    setAutoLogoutNotice(null);
+    localStorage.setItem('dips_is_authenticated', 'true');
+    localStorage.setItem('dips_user_data', JSON.stringify(activeUser));
+    localStorage.setItem('dips_last_activity_timestamp', String(Date.now()));
+  };
+
   const logout = () => {
     setIsAuthenticated(false);
     localStorage.removeItem('dips_is_authenticated');
@@ -267,6 +286,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         login,
         validateCredentials,
         verifyOTPAndLogin,
+        loginWithVerifiedMobile,
         logout,
         changePassword,
         resetDefaultCredentials,
