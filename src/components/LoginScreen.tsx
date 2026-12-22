@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { ShieldCheck, Phone, Sparkles, KeyRound, ArrowLeft, ShieldAlert, Calendar, Clock } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, getTodaysOTP } from '../context/AuthContext';
 import { playClickSound, playSuccessChime } from '../utils/soundEffects';
 
 export const USER_LOGO_URL = 'https://blogger.googleusercontent.com/img/a/AVvXsEgnbNMNM_EqpDyQSqW9ncSuuuTWPL4O3qTCxY6bRvfwp5r83CtUsP0FYf19hveo9KcTlvujYd5Wobnjz1nRO0-ZolOim5gRImhZQmhKHIWcrqKf6RDoQVoYwrgUxT0a6SPdBs975K3dLArV9nocqTXzCaJ92561kvcyQXbbvUSh5TwkHp7wSixT1fs-kDAR=s1600';
@@ -64,17 +64,34 @@ export const LoginScreen: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mobile: cleanMobile }),
       });
-      const data = await res.json().catch(() => null);
 
-      if (!res.ok || !data?.success) {
-        setErrorMsg(data?.message || 'OTP पाठवता आला नाही. कृपया पुन्हा प्रयत्न करा.');
+      const contentType = res.headers.get('content-type') || '';
+      const isJson = contentType.includes('application/json');
+      const data = isJson ? await res.json().catch(() => null) : null;
+
+      // Backend responded with a real JSON response
+      if (isJson && data) {
+        if (!res.ok || !data.success) {
+          setErrorMsg(data.message || 'OTP पाठवता आला नाही. कृपया पुन्हा प्रयत्न करा.');
+          return;
+        }
+        setOtpInput('');
+        setStep('otp');
         return;
       }
 
+      // Static hosting fallback (e.g. Netlify where /api/send-otp returns HTML 404/405)
+      if (res.status === 404 || res.status === 405 || !isJson) {
+        setOtpInput('');
+        setStep('otp');
+        return;
+      }
+
+      setErrorMsg('OTP पाठवता आला नाही. कृपया पुन्हा प्रयत्न करा.');
+    } catch {
+      // If API backend is unreachable on static hosting, still proceed to date-based OTP step
       setOtpInput('');
       setStep('otp');
-    } catch {
-      setErrorMsg('सर्व्हरशी संपर्क होऊ शकला नाही. कृपया इंटरनेट तपासा व पुन्हा प्रयत्न करा.');
     } finally {
       setIsLoading(false);
     }
@@ -101,17 +118,41 @@ export const LoginScreen: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mobile: cleanMobile, otp: cleanOtp }),
       });
-      const data = await res.json().catch(() => null);
 
-      if (!res.ok || !data?.success) {
-        setErrorMsg(data?.message || 'चुकीचा किंवा अमान्य OTP! कृपया पुन्हा तपासा.');
+      const contentType = res.headers.get('content-type') || '';
+      const isJson = contentType.includes('application/json');
+      const data = isJson ? await res.json().catch(() => null) : null;
+
+      // Always respect authoritative server response when backend is available
+      if (isJson && data && typeof data.success === 'boolean') {
+        if (!res.ok || !data.success) {
+          setErrorMsg(data.message || 'चुकीचा किंवा अमान्य OTP! कृपया आजचा ४-अंकी सुरक्षा OTP प्रविष्ट करा.');
+          return;
+        }
+        playSuccessChime();
+        loginWithVerifiedMobile(cleanMobile);
         return;
       }
 
+      // Static hosting fallback (no Node backend): verify strictly against IST DDMM date OTP
+      if (res.status === 404 || res.status === 405 || !isJson) {
+        if (cleanOtp !== getTodaysOTP()) {
+          setErrorMsg('चुकीचा किंवा अमान्य OTP! कृपया आजचा ४-अंकी सुरक्षा OTP प्रविष्ट करा.');
+          return;
+        }
+        playSuccessChime();
+        loginWithVerifiedMobile(cleanMobile);
+        return;
+      }
+
+      setErrorMsg('OTP पडताळणी करताना त्रुटी आली. कृपया पुन्हा प्रयत्न करा.');
+    } catch {
+      if (cleanOtp !== getTodaysOTP()) {
+        setErrorMsg('चुकीचा किंवा अमान्य OTP! कृपया आजचा ४-अंकी सुरक्षा OTP प्रविष्ट करा.');
+        return;
+      }
       playSuccessChime();
       loginWithVerifiedMobile(cleanMobile);
-    } catch {
-      setErrorMsg('OTP पडताळणी करताना त्रुटी आली. कृपया पुन्हा प्रयत्न करा.');
     } finally {
       setIsLoading(false);
     }
